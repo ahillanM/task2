@@ -82,11 +82,12 @@ def find_vineyards(bw, s):
     Step 2 fills each shape's own row lines with a larger closing (done per shape, so it cannot merge neighbours).
     Returns a list of (x0, y0, filled_mask_crop), left to right."""
     black = (bw == 0).astype(np.uint8)
-    m = cv2.morphologyEx(black, cv2.MORPH_CLOSE, ellipse(odd(9 * s)))
+    k_close = max(11, odd(9 * s))
+    m = cv2.morphologyEx(black, cv2.MORPH_CLOSE, ellipse(k_close))
     n, labels, stats, _ = cv2.connectedComponentsWithStats(m, connectivity=4)
     ids = [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] > 50000 * s * s]
     ids.sort(key=lambda i: stats[i, cv2.CC_STAT_LEFT])
-    k_fill, H, W = odd(31 * s), *bw.shape
+    k_fill, H, W = max(31, odd(31 * s)), *bw.shape
     out = []
     for i in ids:
         x, y, w, h = stats[i, :4]
@@ -287,11 +288,24 @@ def count_rows(rows, spacing_px, s, min_len_px, tol=0.35):
 
 
 # ------------------------------------------------------------------ analysis of one mask
+MIN_ANALYSIS_WIDTH = 2000     # masks narrower than this are upscaled so scaled parameters stay in their tuned regime
+
 def analyse(mask_path, out_dir, metres_per_px=None, tol=10.0, min_region=12.0, min_width=1.5, min_row_len=0.25, quality=100):
     """Finds the vineyards of one mask, saves one mask image per vineyard (<stem>_<n>.jpg in out_dir/masks) and a
     labelled overview (<stem>_labeled.png in out_dir).  Returns one record (dict) per vineyard."""
     mask_path, out_dir = Path(mask_path), Path(out_dir)
-    img = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
+    img_orig = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
+    H_orig, W_orig = img_orig.shape
+
+    # Upscale small masks so that all size-dependent parameters stay in their tuned regime.
+    # INTER_NEAREST preserves the binary edges; spacing is reported in original-image pixels.
+    if W_orig < MIN_ANALYSIS_WIDTH:
+        up = MIN_ANALYSIS_WIDTH / W_orig                           # upscale factor (>1)
+        img = cv2.resize(img_orig, (MIN_ANALYSIS_WIDTH, int(round(H_orig * up))), interpolation=cv2.INTER_NEAREST)
+    else:
+        up = 1.0
+        img = img_orig
+
     H, W = img.shape
     s = W / 8000.0
     margin = odd(31 * s)
@@ -333,28 +347,41 @@ def analyse(mask_path, out_dir, metres_per_px=None, tol=10.0, min_region=12.0, m
     regions.sort(key=lambda r: (r["cx"], r["cy"]))                     # number the vineyards left to right
 
     (out_dir / "masks").mkdir(parents=True, exist_ok=True)
-    vis = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+    vis = cv2.cvtColor(img_orig, cv2.COLOR_GRAY2BGR)                   # labelled overview at original resolution
     results = []
     for k, r in enumerate(regions, 1):
         name = f"{mask_path.stem}_{k}.jpg"
-        canvas = np.zeros((H, W), np.uint8)                            # white = this vineyard, black = everything else
+        # Build region mask at analysis resolution, then map back to original size
+        canvas = np.zeros((H, W), np.uint8)
         h, w = r["reg"].shape
         canvas[r["y0"]:r["y0"] + h, r["x0"]:r["x0"] + w][r["reg"]] = 255
+        if up != 1.0:
+            canvas = cv2.resize(canvas, (W_orig, H_orig), interpolation=cv2.INTER_NEAREST)
         cv2.imwrite(str(out_dir / "masks" / name), canvas, [cv2.IMWRITE_JPEG_QUALITY, quality])
 
+        # Coordinates in original-image space for the overlay
+        ox0, oy0 = int(round(r["x0"] / up)), int(round(r["y0"] / up))
+        oh, ow = int(round(h / up)), int(round(w / up))
+        oh, ow = min(oh, H_orig - oy0), min(ow, W_orig - ox0)
+        reg_orig = cv2.resize(r["reg"].astype(np.uint8), (ow, oh), interpolation=cv2.INTER_NEAREST) > 0
         colour = cv2.cvtColor(np.uint8([[[int(k * 37) % 180, 200, 255]]]), cv2.COLOR_HSV2BGR)[0, 0].tolist()
-        sub = vis[r["y0"]:r["y0"] + h, r["x0"]:r["x0"] + w]
-        dark = r["reg"] & (img[r["y0"]:r["y0"] + h, r["x0"]:r["x0"] + w] < 128)
+        sub = vis[oy0:oy0 + oh, ox0:ox0 + ow]
+        dark = reg_orig & (img_orig[oy0:oy0 + oh, ox0:ox0 + ow] < 128)
         sub[dark] = (0.6 * sub[dark] + 0.4 * np.array(colour)).astype(np.uint8)
-        cnts, _ = cv2.findContours(r["reg"].astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        cv2.drawContours(vis, cnts, -1, (0, 0, 255), max(2, int(8 * s)), offset=(r["x0"], r["y0"]))
-        cv2.putText(vis, str(k), (int(r["cx"]), int(r["cy"])), cv2.FONT_HERSHEY_SIMPLEX, 8 * s, (0, 160, 0), max(2, int(18 * s)))
+        cnts, _ = cv2.findContours(reg_orig.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        s_orig = W_orig / 8000.0
+        cv2.drawContours(vis, cnts, -1, (0, 0, 255), max(2, int(8 * s_orig)), offset=(ox0, oy0))
+        ocx, ocy = int(round(r["cx"] / up)), int(round(r["cy"] / up))
+        cv2.putText(vis, str(k), (ocx, ocy), cv2.FONT_HERSHEY_SIMPLEX, max(0.5, 8 * s_orig), (0, 160, 0), max(2, int(18 * s_orig)))
 
+        # Spacing in ORIGINAL pixels (divide out the upscale factor)
+        sp_mean_orig = r["mean_spacing_px"] / up
+        sp_std_orig = r["std_spacing_px"] / up
         rec = dict(mask=name,
-                   mean_spacing_px=round(r["mean_spacing_px"], 2), std_spacing_px=round(r["std_spacing_px"], 2))
+                   mean_spacing_px=round(sp_mean_orig, 2), std_spacing_px=round(sp_std_orig, 2))
         if metres_per_px is not None:
-            rec["mean_spacing_m"] = round(r["mean_spacing_px"] * metres_per_px, 3)
-            rec["std_spacing_m"] = round(r["std_spacing_px"] * metres_per_px, 3)
+            rec["mean_spacing_m"] = round(sp_mean_orig * metres_per_px, 3)
+            rec["std_spacing_m"] = round(sp_std_orig * metres_per_px, 3)
         rec.update(mean_orientation_deg=round(r["mean_orientation_deg"], 1),
                    std_orientation_deg=round(r["std_orientation_deg"], 1),
                    mean_bearing_deg=round((90 + r["mean_orientation_deg"]) % 180, 1),
