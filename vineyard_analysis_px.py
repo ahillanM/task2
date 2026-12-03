@@ -11,12 +11,13 @@ rows for each of them.
 Masks: black = vineyard, white = rows / background.  To get metres: metres = pixels x (metres per pixel).
 
 A VINEYARD is a connected area whose rows all point in about the same direction: the row orientation stays
-within +-10 degrees (--tol) of the vineyard's mean orientation.  Areas separated by a gap (road, path, ...) are
+within +-15 degrees (--tol) of the vineyard's mean orientation, unless two distinct straight-row sections meet
+at a sharp seam (bimodal split).  Areas separated by a gap (road, path, ...) are
 different vineyards even if their rows are parallel.  A block of the mask whose rows turn gradually (a fan, a
-curved terrace) is therefore cut into several vineyards.  To avoid thin slivers a vineyard must be at least
+curved terrace) is only cut when its orientation turns beyond --tol.  To avoid thin slivers a vineyard must be at least
 --min-region-width row spacings wide (default 3.0, measured as the radius of the largest circle that fits in it)
 and --min-region-area square row spacings large (default 35); smaller pieces are merged into their neighbour,
-which can push a few row points outside the +-10 degree window (see pct_within_tol below).
+which can push a few row points outside the +-tol window (see pct_within_tol below).
 
 Outputs in --out (default results/):
     masks/<image>_<n>.jpg   one mask per vineyard, same size as the input mask, WHITE = this vineyard
@@ -244,6 +245,70 @@ def fill_and_clean(labels, inside, valid, min_cells, min_radius):
         labels = np.where(small, 0, labels)
     return labels
 
+def _has_large_piece(mask, min_cells, min_radius):
+    """True if mask has at least one 8-connected component meeting both area and inscribed-radius thresholds."""
+    n, lab, st, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
+    for i in range(1, n):
+        if st[i, cv2.CC_STAT_AREA] < min_cells:
+            continue
+        sub = lab[st[i, 1]:st[i, 1] + st[i, 3], st[i, 0]:st[i, 0] + st[i, 2]] == i
+        if ndi.distance_transform_edt(sub).max() >= min_radius:
+            return True
+    return False
+
+def split_bimodal(theta, valid, labels, min_cells, min_radius, min_sep=8.0, min_var_red=0.88):
+    """Split any region composed of two sharp straight-row sub-blocks meeting at a seam (high variance reduction
+    under 2-means clustering on doubled angles), even if their separation is smaller than tol."""
+    next_id = int(labels.max()) + 1
+    changed = False
+    for j in range(1, int(labels.max()) + 1):
+        reg_valid = valid & (labels == j)
+        if reg_valid.sum() < 2 * min_cells:
+            continue
+        angs = theta[reg_valid]
+        std = float(np.sqrt((circ_dev(angs, circ_mean(angs)) ** 2).mean()))
+        if std < 2.5:
+            continue
+        vecs = np.column_stack([np.cos(np.radians(2 * angs)), np.sin(np.radians(2 * angs))])
+        vc = vecs - vecs.mean(0)
+        _, ev = np.linalg.eigh(vc.T @ vc)
+        proj = vc @ ev[:, 1]
+        if not (proj < 0).any() or not (proj >= 0).any():
+            continue
+        c1, c2 = vecs[proj < 0].mean(0), vecs[proj >= 0].mean(0)
+        m1 = proj < 0
+        for _ in range(10):
+            m1_new = ((vecs - c1) ** 2).sum(1) < ((vecs - c2) ** 2).sum(1)
+            if not m1_new.any() or m1_new.all():
+                m1 = m1_new
+                break
+            if np.array_equal(m1_new, m1):
+                break
+            m1 = m1_new
+            c1, c2 = vecs[m1].mean(0), vecs[~m1].mean(0)
+        if not m1.any() or m1.all():
+            continue
+        a1 = 0.5 * np.degrees(np.arctan2(c1[1], c1[0]))
+        a2 = 0.5 * np.degrees(np.arctan2(c2[1], c2[0]))
+        sep = abs(circ_dev(a1, a2))
+        s1 = float(np.sqrt((circ_dev(angs[m1], a1) ** 2).mean()))
+        s2 = float(np.sqrt((circ_dev(angs[~m1], a2) ** 2).mean()))
+        f1 = m1.mean()
+        var_red = 1.0 - (f1 * s1 ** 2 + (1 - f1) * s2 ** 2) / max(1e-6, std ** 2)
+        if sep < min_sep or var_red < min_var_red:
+            continue
+        ys, xs = np.where(reg_valid)
+        m1_grid = np.zeros_like(valid)
+        m2_grid = np.zeros_like(valid)
+        m1_grid[ys[m1], xs[m1]] = True
+        m2_grid[ys[~m1], xs[~m1]] = True
+        if _has_large_piece(m1_grid, min_cells, min_radius) and _has_large_piece(m2_grid, min_cells, min_radius):
+            labels[m2_grid] = next_id
+            labels[(labels == j) & (~reg_valid)] = 0
+            next_id += 1
+            changed = True
+    return labels, changed
+
 def upsample_labels(labels, shape, qf=0.25):
     """Grid labels -> full-resolution label map with smooth boundaries (bilinear on one-hot maps, then argmax)."""
     H, W = shape
@@ -291,7 +356,7 @@ def count_rows(rows, spacing_px, s, min_len_px, tol=0.35):
 # ------------------------------------------------------------------ analysis of one mask
 MIN_ANALYSIS_WIDTH = 2000     # masks narrower than this are upscaled so scaled parameters stay in their tuned regime
 
-def analyse(mask_path, out_dir, metres_per_px=None, tol=10.0, min_region=35.0, min_width=3.0, min_row_len=0.25, quality=100):
+def analyse(mask_path, out_dir, metres_per_px=None, tol=15.0, min_region=35.0, min_width=3.0, min_row_len=0.25, quality=100):
     """Finds the vineyards of one mask, saves one mask image per vineyard (<stem>_<n>.jpg in out_dir/masks) and a
     labelled overview (<stem>_labeled.png in out_dir).  Returns one record (dict) per vineyard."""
     mask_path, out_dir = Path(mask_path), Path(out_dir)
@@ -324,6 +389,9 @@ def analyse(mask_path, out_dir, metres_per_px=None, tol=10.0, min_region=35.0, m
         theta, valid, inside = orientation_grid(pts, tang, vm.shape, vm, sp_est)
         labels, _ = segment_orientation(theta, valid, tol, min_cells, min_radius)
         labels = fill_and_clean(labels, inside, valid, min_cells, min_radius)
+        labels, split_changed = split_bimodal(theta, valid, labels, min_cells, min_radius)
+        if split_changed:
+            labels = fill_and_clean(labels, inside, valid, min_cells, min_radius)
         lab_full = upsample_labels(labels, vm.shape)
         seed_lab = lab_full[np.clip(pts[:, 1].astype(int), 0, vm.shape[0] - 1), np.clip(pts[:, 0].astype(int), 0, vm.shape[1] - 1)]
         inner = cv2.erode(vm, np.ones((margin, margin), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
@@ -402,8 +470,8 @@ def print_result(r, mpp=None):
 
 def add_region_args(ap):
     ap.add_argument("--out", default="results", help="output folder (default: results)")
-    ap.add_argument("--tol", type=float, default=10.0,
-                    help="a vineyard's rows stay within this many degrees of its mean orientation (default 10)")
+    ap.add_argument("--tol", type=float, default=15.0,
+                    help="a vineyard's rows stay within this many degrees of its mean orientation (default 15)")
     ap.add_argument("--min-region-area", type=float, default=35.0,
                     help="smallest vineyard, in square row spacings (default 35); smaller pieces are merged into a neighbour")
     ap.add_argument("--min-region-width", type=float, default=3.0,
