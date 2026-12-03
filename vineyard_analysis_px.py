@@ -309,6 +309,85 @@ def split_bimodal(theta, valid, labels, min_cells, min_radius, min_sep=8.0, min_
             changed = True
     return labels, changed
 
+def local_boundary_refine(theta, valid, inside, labels, sp_est, min_cells, min_radius):
+    """Re-assign boundary cells to whichever adjacent region mean is closest in angle, removing greedy
+    discovery-order bias without letting a label jump across another region."""
+    ids = [j for j in range(1, int(labels.max()) + 1) if (valid & (labels == j)).any()]
+    if len(ids) <= 1:
+        return labels
+    mus = {j: circ_mean(theta[valid & (labels == j)]) for j in ids}
+    r_cells = max(2, int(round(1.5 * sp_est * 0.125)))
+    k = ellipse(2 * r_cells + 1)
+    present = {j: cv2.dilate((labels == j).astype(np.uint8), k) > 0 for j in ids}
+    bnd = valid & (sum(present[j].astype(np.int32) for j in ids) >= 2)
+    if not bnd.any():
+        return labels
+    best_lab = labels.copy()
+    best_dist = np.full(theta.shape, 1e9, np.float32)
+    for j in ids:
+        d = np.abs(circ_dev(theta, mus[j]))
+        better = bnd & present[j] & (d < best_dist)
+        best_dist[better] = d[better]
+        best_lab[better] = j
+    return fill_and_clean(best_lab, inside, valid, min_cells, min_radius)
+
+def snap_to_rows(lab_full, white, vm, pts, tang, s):
+    """Prevent region boundaries from cutting straight row lines in half: assign each straight row segment
+    spanning a boundary to the touched region with closest orientation, then fill soil to the nearest row."""
+    ids = [int(j) for j in np.unique(lab_full[vm > 0]) if j > 0]
+    if len(ids) <= 1:
+        return lab_full
+    seed_lab = lab_full[np.clip(pts[:, 1].astype(int), 0, vm.shape[0] - 1),
+                        np.clip(pts[:, 0].astype(int), 0, vm.shape[1] - 1)]
+    mus = {}
+    for j in ids:
+        sel = seed_lab == j
+        if sel.sum() >= 30:
+            mus[j] = circ_mean(np.degrees(np.arctan2(tang[sel, 1], tang[sel, 0])))
+    if len(mus) <= 1:
+        return lab_full
+
+    k_e = max(5, odd(11 * s))
+    inner = cv2.erode(vm, np.ones((k_e, k_e), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    rows = ((white > 0) & (inner > 0)).astype(np.uint8)
+    n, ll, st, _ = cv2.connectedComponentsWithStats(rows, connectivity=8)
+
+    row_lab = np.zeros_like(lab_full)
+    changed = False
+    for i in range(1, n):
+        if st[i, cv2.CC_STAT_AREA] <= 150 * s * s:
+            continue
+        ys, xs = np.where(ll == i)
+        lv = lab_full[ys, xs]
+        u, c = np.unique(lv[lv > 0], return_counts=True)
+        if len(u) == 0:
+            continue
+        if len(u) == 1:
+            row_lab[ys, xs] = u[0]
+            continue
+        P = np.column_stack([xs, ys]).astype(float)
+        if len(P) > 600:
+            P = P[np.random.RandomState(i).choice(len(P), 600, replace=False)]
+        cm = P.mean(0)
+        w, v = np.linalg.eigh(np.cov((P - cm).T))
+        # Only snap genuinely straight row segments (small perpendicular spread, strongly elongated)
+        if np.sqrt(max(0.0, w[0])) > max(8.0, 12.0 * s) or w[1] < 16 * w[0] + 1e-9:
+            row_lab[ys, xs] = lv
+            continue
+        cands = [int(k) for k in u if int(k) in mus]
+        if not cands:
+            row_lab[ys, xs] = lv
+            continue
+        ang = np.degrees(np.arctan2(v[1, 1], v[0, 1]))
+        best = min(cands, key=lambda k: (abs(circ_dev(ang, mus[k])), -int(c[u == k][0])))
+        row_lab[ys, xs] = best
+        changed = True
+
+    if not changed:
+        return lab_full
+    idx = ndi.distance_transform_edt(row_lab == 0, return_distances=False, return_indices=True)
+    return np.where(vm > 0, row_lab[idx[0], idx[1]], 0).astype(np.int32)
+
 def upsample_labels(labels, shape, qf=0.25):
     """Grid labels -> full-resolution label map with smooth boundaries (bilinear on one-hot maps, then argmax)."""
     H, W = shape
@@ -392,7 +471,9 @@ def analyse(mask_path, out_dir, metres_per_px=None, tol=15.0, min_region=35.0, m
         labels, split_changed = split_bimodal(theta, valid, labels, min_cells, min_radius)
         if split_changed:
             labels = fill_and_clean(labels, inside, valid, min_cells, min_radius)
+        labels = local_boundary_refine(theta, valid, inside, labels, sp_est, min_cells, min_radius)
         lab_full = upsample_labels(labels, vm.shape)
+        lab_full = snap_to_rows(lab_full, white, vm, pts, tang, s)
         seed_lab = lab_full[np.clip(pts[:, 1].astype(int), 0, vm.shape[0] - 1), np.clip(pts[:, 0].astype(int), 0, vm.shape[1] - 1)]
         inner = cv2.erode(vm, np.ones((margin, margin), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
         for j in np.unique(lab_full[vm > 0]):
