@@ -14,8 +14,8 @@ A VINEYARD is a connected area whose rows all point in about the same direction:
 within +-10 degrees (--tol) of the vineyard's mean orientation.  Areas separated by a gap (road, path, ...) are
 different vineyards even if their rows are parallel.  A block of the mask whose rows turn gradually (a fan, a
 curved terrace) is therefore cut into several vineyards.  To avoid thin slivers a vineyard must be at least
---min-region-width row spacings wide (default 1.5, measured as the radius of the largest circle that fits in it)
-and --min-region-area square row spacings large (default 12); smaller pieces are merged into their neighbour,
+--min-region-width row spacings wide (default 3.0, measured as the radius of the largest circle that fits in it)
+and --min-region-area square row spacings large (default 35); smaller pieces are merged into their neighbour,
 which can push a few row points outside the +-10 degree window (see pct_within_tol below).
 
 Outputs in --out (default results/):
@@ -144,14 +144,15 @@ def row_spacing_samples(white, pts, tang, s):
     smoothed image (sub-pixel peak positions).  Every seed point gives one sample per neighbouring row.
     Returns (seed_index, distance_px) arrays."""
     nrm = np.column_stack([-tang[:, 1], tang[:, 0]])
-    g = cv2.GaussianBlur(white.astype(np.float32), (0, 0), sigmaX=9 * s * 0.45)
+    g = cv2.GaussianBlur(white.astype(np.float32), (0, 0), sigmaX=max(2.0, 9 * s * 0.45))
     step = 0.5
-    R = np.arange(-160 * s, 160 * s + step, step)
+    max_r = max(250.0, 320.0 * s)
+    R = np.arange(-max_r, max_r + step, step)
     X = pts[:, 0, None] + nrm[:, 0, None] * R[None, :]
     Y = pts[:, 1, None] + nrm[:, 1, None] * R[None, :]
     prof = ndi.map_coordinates(g, [Y, X], order=1, mode="constant", cval=0)
     mid, thr, min_gap = len(R) // 2, 0.35 * prof.max(), 25 * s
-    half = int(6 * s / step)
+    half = int(max(3.0, 6 * s) / step)
     idx, val = [], []
     for i, p in enumerate(prof):
         i0 = mid - half + int(np.argmax(p[mid - half: mid + half + 1]))
@@ -290,7 +291,7 @@ def count_rows(rows, spacing_px, s, min_len_px, tol=0.35):
 # ------------------------------------------------------------------ analysis of one mask
 MIN_ANALYSIS_WIDTH = 2000     # masks narrower than this are upscaled so scaled parameters stay in their tuned regime
 
-def analyse(mask_path, out_dir, metres_per_px=None, tol=10.0, min_region=12.0, min_width=1.5, min_row_len=0.25, quality=100):
+def analyse(mask_path, out_dir, metres_per_px=None, tol=10.0, min_region=35.0, min_width=3.0, min_row_len=0.25, quality=100):
     """Finds the vineyards of one mask, saves one mask image per vineyard (<stem>_<n>.jpg in out_dir/masks) and a
     labelled overview (<stem>_labeled.png in out_dir).  Returns one record (dict) per vineyard."""
     mask_path, out_dir = Path(mask_path), Path(out_dir)
@@ -403,10 +404,10 @@ def add_region_args(ap):
     ap.add_argument("--out", default="results", help="output folder (default: results)")
     ap.add_argument("--tol", type=float, default=10.0,
                     help="a vineyard's rows stay within this many degrees of its mean orientation (default 10)")
-    ap.add_argument("--min-region-area", type=float, default=12.0,
-                    help="smallest vineyard, in square row spacings (default 12); smaller pieces are merged into a neighbour")
-    ap.add_argument("--min-region-width", type=float, default=1.5,
-                    help="a vineyard must be at least this wide, in row spacings (radius of the largest circle that fits; default 1.5). "
+    ap.add_argument("--min-region-area", type=float, default=35.0,
+                    help="smallest vineyard, in square row spacings (default 35); smaller pieces are merged into a neighbour")
+    ap.add_argument("--min-region-width", type=float, default=3.0,
+                    help="a vineyard must be at least this wide, in row spacings (radius of the largest circle that fits; default 3.0). "
                          "Lower = more, thinner vineyards that follow the tolerance more closely")
     ap.add_argument("--min-row-len", type=float, default=0.25,
                     help="shortest row that counts, in row spacings (default 0.25)")
