@@ -51,6 +51,7 @@ import numpy as np
 from scipy import ndimage as ndi
 from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
+from skimage.segmentation import watershed
 
 EXTS = {".png", ".jpg", ".jpeg"}
 
@@ -179,22 +180,27 @@ def trimmed_stats(v):
 
 
 # ------------------------------------------------------------------ vineyards = connected areas of similar row orientation
-def orientation_grid(pts, tang, shape, vm, spacing_px, gf=0.125):
-    """Smooth map of the row orientation (deg) on a coarse grid (cell = 1/gf px).  Orientation is averaged as
-    doubled-angle vectors and extrapolated to the whole shape (normalised Gaussian convolution)."""
-    H, W = shape
-    gh, gw = int(np.ceil(H * gf)), int(np.ceil(W * gf))
+def _smooth_orientations(pts, tang, shape, inside, sigma, gf=0.125):
+    """Normalised Gaussian convolution of doubled-angle tangent vectors onto the coarse grid."""
+    gh, gw = inside.shape
     gx = np.clip((pts[:, 0] * gf).astype(int), 0, gw - 1)
     gy = np.clip((pts[:, 1] * gf).astype(int), 0, gh - 1)
     a2 = 2 * np.arctan2(tang[:, 1], tang[:, 0])
     C = np.zeros((gh, gw), np.float32); S = np.zeros_like(C); N = np.zeros_like(C)
     np.add.at(C, (gy, gx), np.cos(a2)); np.add.at(S, (gy, gx), np.sin(a2)); np.add.at(N, (gy, gx), 1.0)
-    sigma = max(1.5, spacing_px * gf)                          # about one row spacing
     Cb, Sb, Nb = (cv2.GaussianBlur(a, (0, 0), sigma) for a in (C, S, N))
-    inside = cv2.resize(vm.astype(np.float32), (gw, gh), interpolation=cv2.INTER_AREA) > 0.5
     valid = inside & (Nb > 1e-5)
     theta = np.zeros((gh, gw), np.float32)
     theta[valid] = 0.5 * np.degrees(np.arctan2(Sb[valid] / Nb[valid], Cb[valid] / Nb[valid]))
+    return theta, valid
+
+def orientation_grid(pts, tang, shape, vm, spacing_px, gf=0.125):
+    """Smooth map of the row orientation (deg) on a coarse grid (cell = 1/gf px).  Orientation is averaged as
+    doubled-angle vectors and extrapolated to the whole shape (normalised Gaussian convolution)."""
+    H, W = shape
+    gh, gw = int(np.ceil(H * gf)), int(np.ceil(W * gf))
+    inside = cv2.resize(vm.astype(np.float32), (gw, gh), interpolation=cv2.INTER_AREA) > 0.5
+    theta, valid = _smooth_orientations(pts, tang, shape, inside, max(1.5, spacing_px * gf), gf)
     return theta, valid, inside
 
 def segment_orientation(theta, valid, tol, min_cells, min_radius):
@@ -309,6 +315,96 @@ def split_bimodal(theta, valid, labels, min_cells, min_radius, min_sep=8.0, min_
             changed = True
     return labels, changed
 
+def _orientation_jump_map(theta, valid, step):
+    """Max circular orientation difference across +-step grid cells along 4 directions."""
+    gh, gw = theta.shape
+    diffs = []
+    for dy, dx in ((0, step), (step, 0), (step, step), (step, -step)):
+        y1s, y1e = max(0, -dy), gh - max(0, dy)
+        x1s, x1e = max(0, -dx), gw - max(0, dx)
+        y2s, y2e = max(0, dy), gh - max(0, -dy)
+        x2s, x2e = max(0, dx), gw - max(0, -dx)
+        ok = valid[y1s:y1e, x1s:x1e] & valid[y2s:y2e, x2s:x2e]
+        d = np.zeros((gh, gw), np.float32)
+        cy_s, cx_s = (y1s + y2s) // 2, (x1s + x2s) // 2
+        d[cy_s:cy_s + (y1e - y1s), cx_s:cx_s + (x1e - x1s)] = np.where(
+            ok, np.abs(circ_dev(theta[y1s:y1e, x1s:x1e], theta[y2s:y2e, x2s:x2e])), 0)
+        diffs.append(d)
+    return np.maximum.reduce(diffs)
+
+def split_seams(pts, tang, shape, inside, valid, sp_est, labels, min_cells, min_radius, seam_thr=6.0, min_jump=6.0, gf=0.125):
+    """Split regions along sharp spatial orientation seams (where local orientation jumps abruptly across a
+    boundary line), using watershed from flat interior cores and merging pairs whose boundary jump is weak."""
+    th, v2 = _smooth_orientations(pts, tang, shape, inside, max(1.2, 0.75 * sp_est * gf), gf)
+    step = max(2, int(round(1.5 * sp_est * gf)))
+    gmax = _orientation_jump_map(th, v2, step)
+
+    r_erode = max(2, int(round(2.0 * sp_est * gf)))
+    k_er = ellipse(2 * r_erode + 1)
+    k_band = ellipse(2 * max(4, int(round(4.0 * sp_est * gf))) + 1)
+    core_min_r = max(2.0, min_radius - r_erode)
+    core_min_a = max(30, 0.2 * min_cells)
+
+    next_id = int(labels.max()) + 1
+    changed = False
+    for j in range(1, int(labels.max()) + 1):
+        reg = (labels == j) & inside
+        if (reg & valid).sum() < 2 * min_cells:
+            continue
+        flat = reg & v2 & (gmax <= seam_thr)
+        cores = cv2.erode(flat.astype(np.uint8), k_er, borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
+        n, cc, st, _ = cv2.connectedComponentsWithStats(cores.astype(np.uint8), connectivity=4)
+        markers = np.zeros(inside.shape, np.int32)
+        m_cnt = 0
+        for i in range(1, n):
+            if st[i, cv2.CC_STAT_AREA] < core_min_a:
+                continue
+            sub = cc[st[i, 1]:st[i, 1] + st[i, 3], st[i, 0]:st[i, 0] + st[i, 2]] == i
+            if ndi.distance_transform_edt(sub).max() >= core_min_r:
+                m_cnt += 1
+                markers[cc == i] = m_cnt
+        if m_cnt < 2:
+            continue
+
+        ws = watershed(gmax, markers=markers, mask=reg)
+        ws_ids = list(range(1, m_cnt + 1))
+        while len(ws_ids) >= 2:
+            best_pair, best_jump = None, 1e9
+            for a_i in range(len(ws_ids)):
+                ua = ws_ids[a_i]
+                ma = ws == ua
+                da_1 = cv2.dilate(ma.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+                da_b = cv2.dilate(ma.astype(np.uint8), k_band) > 0
+                for ub in ws_ids[a_i + 1:]:
+                    mb = ws == ub
+                    if not (da_1 & mb).any():
+                        continue
+                    db_b = cv2.dilate(mb.astype(np.uint8), k_band) > 0
+                    near_a = ma & db_b & v2 & (gmax <= seam_thr)
+                    near_b = mb & da_b & v2 & (gmax <= seam_thr)
+                    jump = (abs(circ_dev(circ_mean(th[near_a]), circ_mean(th[near_b])))
+                            if near_a.sum() >= 10 and near_b.sum() >= 10 else 0.0)
+                    if jump < best_jump:
+                        best_jump, best_pair = jump, (ua, ub)
+            if best_pair is not None and best_jump < min_jump:
+                ws[ws == best_pair[1]] = best_pair[0]
+                ws_ids.remove(best_pair[1])
+            else:
+                break
+        if len(ws_ids) < 2:
+            continue
+        ws_clean = fill_and_clean(ws, reg, reg & v2, min_cells, min_radius)
+        final_ids = [int(u) for u in np.unique(ws_clean) if u > 0]
+        if len(final_ids) < 2:
+            continue
+        for k_idx, u in enumerate(final_ids):
+            lbl = j if k_idx == 0 else next_id
+            if k_idx > 0:
+                next_id += 1
+            labels[ws_clean == u] = lbl
+        changed = True
+    return labels, changed
+
 def local_boundary_refine(theta, valid, inside, labels, sp_est, min_cells, min_radius):
     """Re-assign boundary cells to whichever adjacent region mean is closest in angle, removing greedy
     discovery-order bias without letting a label jump across another region."""
@@ -331,9 +427,9 @@ def local_boundary_refine(theta, valid, inside, labels, sp_est, min_cells, min_r
         best_lab[better] = j
     return fill_and_clean(best_lab, inside, valid, min_cells, min_radius)
 
-def snap_to_rows(lab_full, white, vm, pts, tang, s):
+def snap_to_rows(lab_full, white, vm, pts, tang, s, sp_est):
     """Prevent region boundaries from cutting straight row lines in half: assign each straight row segment
-    spanning a boundary to the touched region with closest orientation, then fill soil to the nearest row."""
+    spanning a boundary to the touched region with closest orientation, then fill nearby soil to the nearest row."""
     ids = [int(j) for j in np.unique(lab_full[vm > 0]) if j > 0]
     if len(ids) <= 1:
         return lab_full
@@ -347,8 +443,8 @@ def snap_to_rows(lab_full, white, vm, pts, tang, s):
     if len(mus) <= 1:
         return lab_full
 
-    k_e = max(5, odd(11 * s))
-    inner = cv2.erode(vm, np.ones((k_e, k_e), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
+    margin = odd(31 * s)
+    inner = cv2.erode(vm, np.ones((margin, margin), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
     rows = ((white > 0) & (inner > 0)).astype(np.uint8)
     n, ll, st, _ = cv2.connectedComponentsWithStats(rows, connectivity=8)
 
@@ -385,8 +481,10 @@ def snap_to_rows(lab_full, white, vm, pts, tang, s):
 
     if not changed:
         return lab_full
-    idx = ndi.distance_transform_edt(row_lab == 0, return_distances=False, return_indices=True)
-    return np.where(vm > 0, row_lab[idx[0], idx[1]], 0).astype(np.int32)
+    # Only propagate row labels within ~1.5 row spacings so empty headlands/margins keep lab_full intact
+    dist, idx = ndi.distance_transform_edt(row_lab == 0, return_distances=True, return_indices=True)
+    near = (vm > 0) & (dist <= 1.5 * sp_est)
+    return np.where(near, row_lab[idx[0], idx[1]], lab_full).astype(np.int32)
 
 def upsample_labels(labels, shape, qf=0.25):
     """Grid labels -> full-resolution label map with smooth boundaries (bilinear on one-hot maps, then argmax)."""
@@ -471,9 +569,12 @@ def analyse(mask_path, out_dir, metres_per_px=None, tol=15.0, min_region=35.0, m
         labels, split_changed = split_bimodal(theta, valid, labels, min_cells, min_radius)
         if split_changed:
             labels = fill_and_clean(labels, inside, valid, min_cells, min_radius)
+        labels, seam_changed = split_seams(pts, tang, vm.shape, inside, valid, sp_est, labels, min_cells, min_radius)
+        if seam_changed:
+            labels = fill_and_clean(labels, inside, valid, min_cells, min_radius)
         labels = local_boundary_refine(theta, valid, inside, labels, sp_est, min_cells, min_radius)
         lab_full = upsample_labels(labels, vm.shape)
-        lab_full = snap_to_rows(lab_full, white, vm, pts, tang, s)
+        lab_full = snap_to_rows(lab_full, white, vm, pts, tang, s, sp_est)
         seed_lab = lab_full[np.clip(pts[:, 1].astype(int), 0, vm.shape[0] - 1), np.clip(pts[:, 0].astype(int), 0, vm.shape[1] - 1)]
         inner = cv2.erode(vm, np.ones((margin, margin), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0)
         for j in np.unique(lab_full[vm > 0]):
