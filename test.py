@@ -7,10 +7,16 @@ masks (vineyard_analysis_px.analyse) and compares the result with the truth.
     1  parallel rows, several spacings and angles   -> 1 vineyard; spacing, orientation, row count exact
     2  wobbly rows with 40 % of the rows broken      -> same checks (a broken row must count once)
     3  rows with alternating spacing 60 / 72 px      -> mean spacing 66, std spacing 6
-    4  fan of rows with angles uniform in +-6 deg    -> 1 vineyard; mean 0, std orientation 12/sqrt(12) = 3.46
+    4  fan of rows with angles uniform in +-4 deg    -> 1 vineyard; mean 0, std orientation 8/sqrt(12) = 2.31
+   4b  fan of +-12 deg, turning smoothly (0.4 deg from row to row, no seam)
+                                                     -> 1 vineyard, every row counted once
     5  ONE connected block, left half rows at 0 deg, right half at 35 deg
                                                      -> split into 2 vineyards, masks do not overlap, each correct
-    6  concentric arcs (rows turn through 330 deg)   -> cut into several vineyards, spacing still correct
+   5b  one block, rows 0 deg | 9 deg (image 55 case) -> 2 vineyards split at the seam
+   5c  one block, rows 0 deg | 6 deg (image 107 case) -> 2 vineyards (jump just above tol 5)
+   5d  one block, rows 0 deg | 3 deg                  -> 1 vineyard (jump within tol)
+    7  parallel rows with one row missing           -> 1 vineyard, every remaining row counted
+    6  concentric arcs (rows turn through 330 deg)   -> every arc stays one row, counted once; spacing correct
 
 Run (vineyard_analysis_px.py must be in the same folder):    python verify_method.py
 """
@@ -139,13 +145,22 @@ def main():
         ok = r is not None and abs(r["mean_spacing_px"] - 66) <= 1.0 and abs(r["std_spacing_px"] - 6.0) <= 0.7
         report("alternating spacing 60/72 (std 6)", ok, f"mean 66 -> {r['mean_spacing_px']}, std 6.0 -> {r['std_spacing_px']}" if r else f"{len(res)} vineyards")
 
-        # 4: standard deviation of orientation (fan, angles uniform in +-6 deg: std = 12/sqrt(12))
-        img, _ = parallel_mask(66, 0, fan_deg=12.0)
+        # 4: standard deviation of orientation (fan, angles uniform in +-4 deg, inside tol 5: std = 8/sqrt(12))
+        img, _ = parallel_mask(66, 0, fan_deg=8.0)
         res = analyse_quiet(img, "fan", tmp)
         r = res[0] if len(res) == 1 else None
-        truth = 12 / np.sqrt(12)
+        truth = 8 / np.sqrt(12)
         ok = r is not None and abs(r["mean_orientation_deg"]) <= 0.7 and abs(r["std_orientation_deg"] - truth) <= 0.7
-        report("fan +-6 deg (std 3.46)", ok, f"mean 0 -> {r['mean_orientation_deg']}, std {truth:.2f} -> {r['std_orientation_deg']}" if r else f"{len(res)} vineyards")
+        report("fan +-4 deg (std 2.31)", ok, f"mean 0 -> {r['mean_orientation_deg']}, std {truth:.2f} -> {r['std_orientation_deg']}" if r else f"{len(res)} vineyards")
+
+        # 4b: a fan wider than the tolerance (+-12 deg) that turns SMOOTHLY: neighbouring rows differ by 0.7 deg, there
+        #     is no seam, so it is one vineyard (vineyards are cut where the direction jumps, not where it drifts)
+        img, n_true = parallel_mask(66, 0, fan_deg=24.0)
+        res = analyse_quiet(img, "wide_fan", tmp)
+        n_rows = sum(r["num_rows"] for r in res)
+        ok = len(res) == 1 and n_rows == n_true and abs(ang_err(res[0]["mean_orientation_deg"], 0)) <= 1.0
+        report("smooth fan +-12 deg (no seam)", ok, f"{len(res)} vineyards, rows {n_true} -> {n_rows} (summed), "
+               f"orient {[r['mean_orientation_deg'] for r in res]}")
 
         # 5: one connected block with two orientation zones -> two vineyards
         img = two_zone_mask()
@@ -163,13 +178,51 @@ def main():
                       f"{L['mean_spacing_px']}, {R['mean_spacing_px']} | mask overlap {overlap} px | boundary x: left ends {xL.max()}, right starts {xR.min()} (block centre {W // 2})")
         report("two orientation zones in one block", ok, detail)
 
-        # 6: concentric arcs: rows turn through all directions -> several vineyards, spacing still right
+        # 5b: like image 55: two blocks meet at a seam where the orientation jumps by only 9 deg, so ALL rows together
+        #     would still fit +-tol.  The rows of one block end at the seam and do not continue into the other block.
+        img = two_zone_mask(ang_left=0.0, ang_right=9.0)
+        res = analyse_quiet(img, "seam_9deg", tmp)
+        ok, detail = False, f"{len(res)} vineyards"
+        if len(res) == 2:
+            L, R = sorted(res, key=lambda r: r["mean_orientation_deg"])
+            mL, mR = load_mask(tmp, L), load_mask(tmp, R)
+            xL, xR = np.where(mL.any(0))[0], np.where(mR.any(0))[0]
+            ok = (abs(ang_err(L["mean_orientation_deg"], 0)) <= 1.0 and abs(ang_err(R["mean_orientation_deg"], 9)) <= 1.0
+                  and xL.max() <= W / 2 + 250 and xR.min() >= W / 2 - 250)
+            detail = f"orient 0 -> {L['mean_orientation_deg']}, 9 -> {R['mean_orientation_deg']} | boundary x: left ends {xL.max()}, right starts {xR.min()}"
+        report("9 deg seam in one block (image 55 case)", ok, detail)
+
+        # 5c / 5d: a seam just above the tolerance splits, one within it does not
+        for ang, want in ((6.0, 2), (3.0, 1)):
+            res = analyse_quiet(two_zone_mask(ang_left=0.0, ang_right=ang), f"seam_{ang:g}deg", tmp)
+            ok = len(res) == want
+            if ok and want == 2:
+                L, R = sorted(res, key=lambda r: r["mean_orientation_deg"])
+                ok = abs(ang_err(L["mean_orientation_deg"], 0)) <= 1.0 and abs(ang_err(R["mean_orientation_deg"], ang)) <= 1.0
+            report(f"{ang:g} deg seam -> {want} vineyard(s)", ok,
+                   f"{len(res)} vineyards, orient {[r['mean_orientation_deg'] for r in res]}")
+
+        # 7: one row missing (dead vines): still one vineyard, the rows on both sides of the gap are neighbours
+        img, n_true = parallel_mask(66, 0)
+        col = img[:, W // 2] > 127
+        runs = np.flatnonzero(np.diff(col.astype(np.int8)) == 1)          # top edge of every white run in the column
+        y_mid = runs[len(runs) // 2]
+        img[y_mid - 20:y_mid + THICK + 20, W // 2 - LEN // 2 + 30:W // 2 + LEN // 2 - 30] = 0
+        res = analyse_quiet(img, "missing_row", tmp)
+        n_rows = sum(r["num_rows"] for r in res)
+        report("one row missing", len(res) == 1 and n_rows == n_true - 1, f"{len(res)} vineyards, rows {n_true - 1} -> {n_rows}")
+
+        # 6: concentric arcs: every arc is ONE row (a row is never cut between vineyards), so every arc is counted
+        #    exactly once over all vineyards; spacing still right
         for sp in (60, 80):
             res = analyse_quiet(arcs_mask(sp), f"arcs{sp}", tmp)
+            n_arcs = len([k for k in range(3, 1000) if sp * k + THICK <= 1700 - 150])
+            n_rows = sum(r["num_rows"] for r in res)
             w = np.array([r["spacing_samples"] for r in res], float)
             m = np.average([r["mean_spacing_px"] for r in res], weights=w) if len(res) else float("nan")
-            ok = len(res) >= 6 and abs(m - sp) / sp <= 0.015
-            report(f"concentric arcs sp={sp}", ok, f"{len(res)} vineyards, spacing {sp} -> {m:.2f} (sample-weighted)")
+            ok = len(res) >= 1 and n_rows == n_arcs and abs(m - sp) / sp <= 0.015
+            report(f"concentric arcs sp={sp}", ok, f"{len(res)} vineyards, rows {n_arcs} -> {n_rows} (summed), "
+                   f"spacing {sp} -> {m:.2f} (sample-weighted)")
 
     passed = sum(1 for _, ok in results if ok)
     print(f"\n{passed}/{len(results)} tests passed")

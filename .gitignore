@@ -8,9 +8,6 @@ venv/
 # IDE
 .vscode/
 
-# Results (regenerable output)
-results/
-
 # OS
 .DS_Store
 Thumbs.db
